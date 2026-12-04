@@ -22,19 +22,24 @@ Then use only OpenCode commands:
 
 ```sh
 opencode plugin add @forgebench/opencode
-opencode auth login forgebench --method oauth
+opencode auth login forgebench
 ```
 
-OpenCode installs the package and registers the Forgebench provider. Sign in with `/connect` (browser) or
-the command above, restart OpenCode if it asks you to, then pick a Forgebench model in `/models`. No
-options or JSON edits are needed for the hosted service at `https://api.forgebench.ai`.
+OpenCode installs the package and registers the Forgebench provider. Connect with `/connect` →
+**ForgeBench gateway key** (or the command above) and paste the gateway key a workspace admin issued to
+you, restart OpenCode if it asks you to, then pick a Forgebench model in `/models`. No options or JSON
+edits are needed for the hosted service at `https://api.forgebench.ai`.
+
+**Browser sign-in is switched off by default.** `/connect` offers only the gateway key until key
+selection on the consent page is reworked (FB-919). Set the `auth` option to `"oauth"` to offer browser sign-in instead of the API key.
+A connection already made through browser sign-in keeps working.
 
 In `/models` each entry reads as the model and the route that serves it, for example
 `Gemini 3.8 Flash (Gemini API)`, `Gemini 3.8 Flash (Vertex)` and `Gemini 3.8 Flash (OpenRouter)`: the same
 model over different credentials in your workspace, each at its own price. `Auto: …` entries are virtual models, so they show no price.
 The catalog is read when OpenCode starts (up to 15 s) and retried in the background if the gateway is slow.
 
-## What browser sign-in gives you
+## What browser sign-in gives you (`auth: "oauth"`)
 
 Browser sign-in runs the same OIDC loopback PKCE login as the Forgebench CLI, then asks you to approve
 model access, which asks for your password a second time. It stores **two separate grants** in
@@ -65,7 +70,7 @@ defaults. Claude Agent context defaults off; other features default on; an expli
 | `url` | Deployment origin (default `https://api.forgebench.ai`). Must be `https` (plain `http` only on loopback); anything else disables every network feature. |
 | `claudeAgentContext` | `true` opts Claude Agent primary sessions into client-side delegation advice and identity. Requires `gateway`. Pinned per session; off or unavailable policy pins identity without advice. Children receive identity only. Gateway-funded models are unaffected. |
 | `gateway` | Register the `forgebench` provider, model discovery and per-request credentials. |
-| `auth` | `"auto"` (default), `"oauth"`, `"key"` or `"none"`: which `/connect` methods are offered. |
+| `auth` | Which `/connect` methods are offered: `"auto"` (default) and `"key"` offer the gateway key only, `"oauth"` offers browser sign-in only, `"none"` offers neither. |
 | `apiKey` | Static gateway key for headless/CI setups (prefer `/connect` or the env var). |
 | `reporting` | Direct session/context delivery. `sync: false` is accepted as the same opt-out. |
 | `context` | `false` keeps reporting on but sends no repository, branch or remote. |

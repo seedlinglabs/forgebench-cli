@@ -194,13 +194,15 @@ try {
   }
 
   // OpenCode may serve its integration registry before its package plugins finish loading.
+  // With no options, /connect offers only the pasted gateway key: browser sign-in is opt-in (FB-919).
   const integration = await start()
-  assert.deepEqual(integration.methods.map(method => method.type), ["oauth", "key"])
+  assert.deepEqual(integration.methods.map(method => method.type), ["key"])
   await stop()
 
+  const smokeOptions = { url, models: ["previous-install"], executable: tripwire, headers: { "X-Forgebench-Profile": "smoke" } }
   writeFileSync(configFile, JSON.stringify({ plugins: [{
     package: `${pkg.name}@${pkg.version}`,
-    options: { url, models: ["previous-install"], executable: tripwire, headers: { "X-Forgebench-Profile": "smoke" } },
+    options: { ...smokeOptions, auth: "oauth" },
   }] }))
   await start()
   const unconnected = await opencode(["models", "--server", api], { env, cwd: base, timeout: 60000 })
@@ -253,6 +255,19 @@ try {
   const authCalls = requests.filter((r) => r.path.includes("/auth/cli/")).length
   assert.ok(authCalls >= 3, "sign-in did not run the exchange, options and redeem stages")
   await stop()
+
+  // A browser connection made before sign-in was switched off keeps working on the default config:
+  // the menu offers only the key, and the stored model key still authorizes discovery and chat.
+  writeFileSync(configFile, JSON.stringify({ plugins: [{ package: `${pkg.name}@${pkg.version}`, options: smokeOptions }] }))
+  const keyOnly = await start()
+  assert.deepEqual(keyOnly.methods.map(method => method.type), ["key"])
+  const before = requests.length
+  const again = await opencode(["run", "--server", api, "--auto", "-m", "forgebench/smoke-model", "say hello again"], { env, cwd: base, timeout: 120000 })
+  const kept = requests.slice(before).filter((r) => r.path.endsWith("/chat/completions"))
+  assert.ok(kept.length >= 1, `existing browser connection made no gateway request after sign-in was switched off:\n${again.stdout}${again.stderr}${again.error ?? ""}`)
+  for (const r of kept) assert.match(r.authorization, new RegExp(`^Bearer ${KEY}-\\d+$`))
+  assert.ok(!`${again.stdout}${again.stderr}`.includes(KEY) && !`${again.stdout}${again.stderr}`.includes(REPORTING_KEY), "key leaked into opencode output")
+  await stop()
   // Informational: `opencode run` exits right after the reply, so on a loaded machine the host can stop
   // before the idle event reaches the plugin. The unit tests cover the event -> spawn path.
   // The tripwire is the proof: nothing ever executed a forgebench binary.
@@ -277,7 +292,7 @@ try {
   }
   scan(base)
   assert.deepEqual(leaks, [], "key found in files under the throwaway tree")
-  console.log(`ok: ${version}: npm plugin add without options, CLI-free browser OAuth, ${chat.length} chat request(s), model discovery, ${reports.length} direct session report(s) with the separate reporting credential, forgebench tripwire silent`)
+  console.log(`ok: ${version}: npm plugin add without options offers only the gateway key, opt-in CLI-free browser OAuth, existing browser connection works with sign-in off, ${chat.length} chat request(s), model discovery, ${reports.length} direct session report(s) with the separate reporting credential, forgebench tripwire silent`)
 } finally {
   daemon?.kill("SIGTERM")
   server.close()

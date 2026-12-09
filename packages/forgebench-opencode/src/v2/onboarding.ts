@@ -27,10 +27,15 @@ async function currentAccess(integration: Plugin.Context["integration"], url: st
 }
 
 /**
- * Registers OpenCode's native `/connect` methods. Browser sign-in stores two
- * distinct grants in OpenCode's own credential store: the model key (`access`)
- * and the reporting key (secret `refresh`). Nothing here installs, locates or
- * runs any Forgebench program.
+ * Registers OpenCode's native `/connect` methods. The default (`auto`) offers
+ * only the pasted gateway key: browser sign-in is switched off until key
+ * selection on the consent page is reworked (FB-919), and is offered only when
+ * `auth` is `"oauth"`. An existing browser connection keeps working either way:
+ * its credential is read from the store, not through the method.
+ *
+ * Browser sign-in stores two distinct grants in OpenCode's own credential
+ * store: the model key (`access`) and the reporting key (secret `refresh`).
+ * Nothing here installs, locates or runs any Forgebench program.
  */
 export async function registerOnboarding(
   integration: Plugin.Context["integration"],
@@ -41,7 +46,7 @@ export async function registerOnboarding(
 ): Promise<void> {
   if (gateway.auth === "none") return
   await integration.transform((editor) => {
-    if (gateway.auth === "auto" || gateway.auth === "oauth") {
+    if (gateway.auth === "oauth") {
       editor.method.update({
         integrationID: PROVIDER_ID,
         method: { id: OAUTH_METHOD_ID, type: "oauth", label: "Sign in with ForgeBench" },

@@ -128,13 +128,14 @@ test("a request without any credential sends no Authorization and keeps the sess
   assert.equal(out.headers["X-Forgebench-Session-Id"], "ses_1")
 })
 
-test("auth auto registers both /connect methods; oauth/key register one; none registers neither", async () => {
+test("auth auto registers only the gateway key; browser sign-in is opt-in with auth oauth; none registers neither", async () => {
   const methods = async (auth) => {
     const { ctx, reg } = fakeCtx({ ...gatewayOptions, auth })
     await setup(ctx, OFFLINE)
     return reg.methods.map((m) => `${m.integrationID}:${m.method.type}`)
   }
-  assert.deepEqual(await methods("auto"), ["forgebench:oauth", "forgebench:key"])
+  assert.deepEqual(await methods("auto"), ["forgebench:key"])
+  assert.deepEqual(await methods(undefined), ["forgebench:key"])
   assert.deepEqual(await methods("oauth"), ["forgebench:oauth"])
   assert.deepEqual(await methods("key"), ["forgebench:key"])
   assert.deepEqual(await methods("none"), [])
@@ -147,7 +148,7 @@ test("authorize() runs the CLI-free sign-in with an opencode-<install> descripto
     return { url: "https://gw.example.com/login", promise: Promise.resolve({ access: "gateway-secret", reportingKey: "reporting-secret", name: "My key", prefix: "sk_x" }) }
   }
   const storage = fakeStorage({ "device-id": "install-123" })
-  const { ctx, reg } = fakeCtx(gatewayOptions, { storage })
+  const { ctx, reg } = fakeCtx({ ...gatewayOptions, auth: "oauth" }, { storage })
   await setup(ctx, { ...OFFLINE, oauth: { startSignIn } })
   const oauth = reg.methods.find((m) => m.method.type === "oauth")
   const authorization = await oauth.authorize({})
@@ -166,7 +167,7 @@ test("authorize() offers sign-in the current model key only from a connection on
   const seen = []
   const startSignIn = async (input) => { seen.push(input); return { url: "u", promise: new Promise(() => {}) } }
   const conn = fakeConnection({ type: "oauth", access: "current-model-key", refresh: "r", metadata: { url: "https://gw.example.com", name: "Kept", prefix: "sk_k" } })
-  const { ctx, reg } = fakeCtx(gatewayOptions, { connection: conn.connection })
+  const { ctx, reg } = fakeCtx({ ...gatewayOptions, auth: "oauth" }, { connection: conn.connection })
   await setup(ctx, { ...OFFLINE, oauth: { startSignIn } })
   await reg.methods.find((m) => m.method.type === "oauth").authorize({})
   const current = seen[0].currentAccess
@@ -181,7 +182,7 @@ test("authorize() offers sign-in the current model key only from a connection on
 
 test("with reporting disabled the reporting grant is not stored", async () => {
   const startSignIn = async () => ({ url: "u", promise: Promise.resolve({ access: "g", reportingKey: "r" }) })
-  const { ctx, reg } = fakeCtx({ ...gatewayOptions, sync: false })
+  const { ctx, reg } = fakeCtx({ ...gatewayOptions, auth: "oauth", sync: false })
   await setup(ctx, { ...OFFLINE, oauth: { startSignIn } })
   const credential = await (await reg.methods.find((m) => m.method.type === "oauth").authorize({})).callback
   assert.equal(credential.refresh, LEGACY_REFRESH)
@@ -189,7 +190,7 @@ test("with reporting disabled the reporting grant is not stored", async () => {
 
 test("sign-in failures propagate to the connect UI", async () => {
   const startSignIn = async () => ({ url: "u", promise: Promise.reject(new Error("declined")) })
-  const { ctx, reg } = fakeCtx(gatewayOptions)
+  const { ctx, reg } = fakeCtx({ ...gatewayOptions, auth: "oauth" })
   await setup(ctx, { ...OFFLINE, oauth: { startSignIn } })
   const authorization = await reg.methods.find((m) => m.method.type === "oauth").authorize({})
   await assert.rejects(authorization.callback, /declined/)
@@ -271,7 +272,7 @@ test("no options enables the hosted gateway, connect methods, MCP and direct rep
   const { ctx, reg } = fakeCtx(undefined)
   const cleanup = await setup(ctx, OFFLINE)
   assert.equal(reg.provider[0].info.settings.baseURL, "https://api.forgebench.ai/v1")
-  assert.deepEqual(reg.methods.map((m) => m.method.type), ["oauth", "key"])
+  assert.deepEqual(reg.methods.map((m) => m.method.type), ["key"])
   assert.deepEqual(reg.mcp, [{ name: "forgebench", config: { type: "remote", url: "https://api.forgebench.ai/mcp", oauth: { client_id: "forgebench-opencode" } } }])
   assert.deepEqual(reg.toolHooks.map((h) => h.name), ["execute.before", "execute.after"])
   assert.equal(reg.subscribed, 1)

@@ -89,14 +89,19 @@ HELPER_SETTING = "otelHeadersHelper"
 HELPER_SOURCE = Path(__file__).resolve().parent / "forgebench_otel_headers.py"
 HELPER_CONFIG = "otel-helper.json"
 KEY_FILE = "otel-key"
+STATUS_FILE = "otel-status.json"  # what the session-start status line names; no secrets
 DATA_ENV = ("CLAUDE_PLUGIN_DATA", "FORGEBENCH_PLUGIN_DATA")  # hooks; the command passes --data
 CONFIGURED = "Configured: Claude Code exports"
 PLAN_TTL = 15 * 60
 LOGIN_TIMEOUT = 300
-SHORT_LINK_LABEL = "Short link (this machine's browser only):"
 BROWSER_OPENED = "Browser: opened the sign-in page."
 BROWSER_NOT_OPENED = "Browser: none could be opened here; open the link yourself."
 DEVICE_LABEL_SUFFIX = "-claude-plugin"  # a key of its own: never rotates the CLI's
+CLI_ENV_KEY = "FORGEBENCH_API_KEY"  # the CLI's own override, read before its credentials file
+KEY_SOURCE = "key_source"  # in the status file: "cli" when the reporting key is the CLI's sign-in
+FROM_CLI = "cli"
+KEY_FROM_CLI = " · key from forgebench CLI"  # the status line's mark
+CLI_KEY_NOTE = "Key: reusing the forgebench CLI's sign-in for this host; no browser needed."
 FIELDS_SENT = (
     "Usage (always): model requests, token counts, cost estimate, durations, session id,"
     " your email, this device's id.",
@@ -331,12 +336,41 @@ def cli_key(key: str) -> bool:
     `forgebench setup --capture otel` writes as a static header. The plugin signs in under its own
     device label, so a static header with any other key was written by an older plugin (0.3.1,
     before the headers helper)."""
-    if key == os.environ.get("FORGEBENCH_API_KEY", "").strip():
+    if key == os.environ.get(CLI_ENV_KEY, "").strip():
         return True
     try:
         return key in read_json(state_dir() / "credentials.json").values()
     except Refused:
         return True  # unreadable: assume the CLI's and leave it alone
+
+
+def cli_credential(url: str) -> str | None:
+    """The key the forgebench CLI itself would use for exactly ``url``, as its ``load_token`` does:
+    ``FORGEBENCH_API_KEY`` when set, else the ``credentials.json`` entry for this base URL (a key
+    stored for another host is never offered here). A missing or unreadable file is None. The key
+    is only read: nothing here writes, rotates or deletes the CLI's credentials."""
+    from_env = os.environ.get(CLI_ENV_KEY, "").strip()
+    if from_env:
+        return from_env
+    try:
+        stored = read_json(state_dir() / "credentials.json").get(url)
+    except Refused:
+        return None
+    return stored.strip() or None if isinstance(stored, str) else None
+
+
+def cli_reporting_key(url: str) -> tuple[str, dict] | None:
+    """``(key, whoami)`` when the CLI is signed in to ``url`` with a key that can report this
+    developer's own sessions (``reporting_key_ok``); None when there is no CLI key for this host,
+    the host rejects it, or it cannot be checked, so the caller signs in as before."""
+    key = cli_credential(url)
+    if not key:
+        return None
+    try:
+        who = whoami(url, key)
+    except Refused:
+        return None
+    return (key, who) if reporting_key_ok(who) else None
 
 
 def saved_telemetry(settings: dict) -> bool | None:
@@ -357,13 +391,6 @@ def saved_telemetry(settings: dict) -> bool | None:
 
 def telemetry_switched_off(settings: dict) -> bool:
     return saved_telemetry(settings) is False
-
-
-def plugin_only_flags(env: dict) -> bool:
-    """Traces or prompt content: the CLI writes neither (traces ``none``, prompts and details
-    ``false``), so on a CLI-keyed exporter only a plugin added them."""
-    return (TRACE_BETA_KEY in env or env.get("OTEL_TRACES_EXPORTER") == "otlp"
-            or any(env.get(k) == "1" for k in CONTENT_ON))
 
 
 @contextlib.contextmanager
@@ -544,12 +571,6 @@ def sign_in(url: str, echo=print) -> str:
 
         def do_GET(self):  # noqa: N802 - http.server API
             parts = urllib.parse.urlsplit(self.path)
-            if parts.path == "/" and result.get("login"):  # the short link: on to the IdP
-                self.send_response(302)
-                self.send_header("Location", result["login"])
-                self.send_header("Cache-Control", "no-store")
-                self.end_headers()
-                return
             if parts.path != "/callback":
                 self.send_error(404)
                 return
@@ -587,8 +608,6 @@ def sign_in(url: str, echo=print) -> str:
     try:
         params = {"redirect": f"http://127.0.0.1:{server.server_address[1]}/callback", "cli_challenge": challenge}
         login = f"{url}/v1/auth/oidc/login?{urllib.parse.urlencode(params)}"
-        result["login"] = login
-        echo(f"{SHORT_LINK_LABEL} http://127.0.0.1:{server.server_address[1]}/")
         echo(f"Opening your browser to sign in to Forgebench and choose a workspace:\n  {login}")
         echo("If the browser cannot reach this machine (SSH, a container or a remote dev box), it ends on a\n"
              f"'can't connect' page at http://127.0.0.1:{server.server_address[1]}/callback?... Copy that whole\n"
@@ -828,11 +847,21 @@ def cmd_enable(args) -> int:
         except OSError:
             key = None
     who = whoami(url, key) if key else None
+    from_cli = reporting_key_ok(who) and key_source() == FROM_CLI  # a kept key keeps its origin
     if not reporting_key_ok(who):
-        key = sign_in(url)
-        who = whoami(url, key)
-        if not reporting_key_ok(who):
-            raise Refused("this sign-in cannot report your own sessions (it needs a developer account); nothing was changed")
+        # The CLI may already be signed in to this host: reuse that key instead of a second browser
+        # sign-in. The copy goes to the plugin's data folder, so it needs helper mode (a static
+        # header in settings.json would pass for the CLI's own setup).
+        reused = cli_reporting_key(url) if helper else None
+        if reused:
+            (key, who), from_cli = reused, True
+            print(CLI_KEY_NOTE)
+        else:
+            from_cli = False
+            key = sign_in(url)
+            who = whoami(url, key)
+            if not reporting_key_ok(who):
+                raise Refused("this sign-in cannot report your own sessions (it needs a developer account); nothing was changed")
     settings = fresh_settings(path)  # the sign-in can wait minutes: build on what is there now
     device = device_id()
     previous = None
@@ -867,6 +896,8 @@ def cmd_enable(args) -> int:
         raise
     ack(url, key, revision, mode, device, "applied")
     plan_file().unlink(missing_ok=True)
+    with contextlib.suppress(OSError):  # only the status line reads it: never fail a finished enable
+        write_json(status_file(), {"workspace": who.get("slug") or None, **({KEY_SOURCE: FROM_CLI} if from_cli else {})})
     print(f"{CONFIGURED} usage{' and traces' if traces else ''} to {url} as {who.get('email')}.")
     print("Restart Claude Code, send one prompt, then run `status` to see whether Forgebench received it.")
     return 0
@@ -915,6 +946,7 @@ def cmd_disable(args) -> int:
         new_settings.pop(HELPER_SETTING)
     write_json(path, new_settings)
     record(None)
+    status_file().unlink(missing_ok=True)
     if key:  # the server stops expecting OTel from this device: both -> local, otel -> off
         try:
             current = (http(f"{url}/v1/sessions/capture-policy?" + urllib.parse.urlencode(
@@ -1028,26 +1060,30 @@ def start_background_sign_in(wait: float = 5.0) -> str:
         link = next((w for w in text.split() if "/v1/auth/oidc/login?" in w), None)
         if link and (BROWSER_OPENED in text or BROWSER_NOT_OPENED in text):
             break
+        if CONFIGURED in text and CLI_KEY_NOTE in text:  # the CLI's sign-in was reused
+            return "forgebench: Telemetry is on with your forgebench CLI sign-in; it starts with your next Claude Code session."
         if CONFIGURED in text:  # a saved sign-in was still valid: no browser needed
             return "forgebench: Telemetry is on again with your saved sign-in; it starts with your next Claude Code session."
         time.sleep(0.1)
     opened = BROWSER_OPENED in text and not running  # a sign-in already waiting opened its tab earlier
     if not link:
         return f"forgebench: Telemetry is on; sign-in is starting. If no browser opens, see {log}."
-    short = next((line.split()[-1] for line in text.splitlines() if line.startswith(SHORT_LINK_LABEL)), None)
-    return sign_in_card(link, short, opened, script)
+    return sign_in_card(link, opened)
 
 
-def sign_in_card(link: str, short: str | None, opened: bool, script: Path) -> str:
+def sign_in_card(link: str, opened: bool) -> str:
     """The sign-in message as a small card: rules, a title, numbered steps, one link per line
-    (so terminals make it clickable), no emoji."""
+    (so terminals make it clickable), no emoji. The link is the https sign-in page on the
+    Forgebench host; the loopback listener is only its redirect target and is never shown."""
     rule = "─" * 64
     lines = ["", rule, "  forgebench  ·  Turn on Claude Code telemetry", rule]
     if opened:
         lines += ["  A sign-in tab has opened in your browser.",
                   "  Sign in there and choose your workspace.",
                   "",
-                  "  No tab?  " + (short or link)]
+                  "  No tab? Open this link:",
+                  "",
+                  "     " + link]
     else:
         lines += ["  1  Open this link and sign in:",
                   "",
@@ -1067,6 +1103,10 @@ SIGNED_IN = ("forgebench: sign-in complete. Telemetry is set up and starts with 
              "session: type /exit, then run claude again.")
 
 
+SIGNED_IN_CLI = ("forgebench: telemetry is set up with your forgebench CLI sign-in (no browser needed) and "
+                 "starts with your next Claude Code session: type /exit, then run claude again.")
+
+
 def signin_result_file() -> Path:
     return state_dir() / "otel-signin-result.json"
 
@@ -1082,7 +1122,7 @@ def cmd_background_enable(args) -> int:
         save_plan(code)
         status = cmd_enable(argparse.Namespace(url=None, traces="on", confirm=code))
         if status == 0:
-            result = {"ok": True, "message": SIGNED_IN}
+            result = {"ok": True, "message": SIGNED_IN_CLI if key_source() == FROM_CLI else SIGNED_IN}
         return status
     except Refused as exc:
         retry = "" if isinstance(exc, StayedOff) else " Run /forgebench:telemetry on to try again."
@@ -1138,6 +1178,64 @@ def cmd_announce(args) -> int:
     return 0
 
 
+def status_file() -> Path:
+    return state_dir() / STATUS_FILE
+
+
+def key_source() -> str | None:
+    """``"cli"`` when the plugin's reporting key is a copy of the forgebench CLI's sign-in."""
+    try:
+        value = read_json(status_file()).get(KEY_SOURCE)
+    except Refused:
+        return None
+    return value if isinstance(value, str) else None
+
+
+def _host(endpoint: object) -> str:
+    """Host (and port) of the exporter endpoint only: never its path, query or credentials."""
+    try:
+        parts = urllib.parse.urlsplit(endpoint if isinstance(endpoint, str) else "")
+        host, port = parts.hostname, parts.port
+    except ValueError:
+        return "an unreadable endpoint"
+    return (f"{host}:{port}" if port else host) if host else "an unreadable endpoint"
+
+
+def status_line(settings: dict, on: bool) -> str | None:
+    """The one line SessionStart shows when nothing needs doing: what Claude Code exports and
+    where, from local files only (no network on session start), and never a header or key.
+    None when there is nothing to say (the setting is off and nothing exports)."""
+    env = env_of(settings)
+    status = exporter_status(env)
+    if on and managed_telemetry():
+        return ("forgebench · warning: telemetry not set up by Forgebench: your organisation's managed "
+                "settings configure Claude Code telemetry and take precedence")
+    if status == "other":
+        return (f"forgebench · warning: telemetry not sent to Forgebench: Claude Code exports to "
+                f"{_host(env.get('OTEL_EXPORTER_OTLP_ENDPOINT'))}; remove that exporter to use Forgebench") if on else None
+    if status != "ours":
+        return None
+    host = _host(env.get("OTEL_EXPORTER_OTLP_ENDPOINT"))
+    if not current_key(settings):
+        return None if not on else (f"forgebench · warning: telemetry to {host} has no reporting key, so nothing is sent; "
+                "run /forgebench:telemetry off, then on")
+    try:
+        workspace = read_json(status_file()).get("workspace")
+    except Refused:
+        workspace = None
+    suffix = f" · {workspace}" if isinstance(workspace, str) and workspace else ""
+    traces = env.get(TRACE_BETA_KEY) == "1" and env.get("OTEL_TRACES_EXPORTER") == "otlp"
+    if not on:  # the forgebench CLI's own setup (the hook leaves it alone): report it, no advice
+        return (f"forgebench · telemetry on → {host} · traces {'on' if traces else 'off'}{suffix}"
+                " (set up by the forgebench CLI)")
+    if on and key_source() == FROM_CLI:
+        suffix += KEY_FROM_CLI
+    if traces:
+        return f"forgebench · telemetry on → {host} · traces on{suffix}"
+    return (f"forgebench · warning: traces off, usage only → {host}{suffix}; "
+            "run /forgebench:telemetry off, then on, to send traces")
+
+
 def cmd_setting(args) -> int:
     """SessionStart hook: apply the plugin's Telemetry setting (the on/off row in /config).
 
@@ -1146,10 +1244,11 @@ def cmd_setting(args) -> int:
     helper, or a static header an older plugin (0.3.1) wrote, which an upgrade leaves behind with
     the setting showing off. An exporter `forgebench setup --capture otel` wrote (a static header
     with the CLI's own key) is not the setting's to remove: the option is off until the user opts
-    in, so it would delete the CLI's setup. Only traces and prompt content an older plugin added
-    to it are taken off, back to the CLI's usage-only shape.
+    in, so it would delete the CLI's setup. Its traces and prompt content are the CLI's too
+    (`forgebench setup --traces on` writes them), so they are left as they are.
     On and nothing is set, or the plugin's key is gone (reinstalled): start the browser sign-in
     in the background and show its link.
+    Otherwise: one status line (``status_line``) when something exports, from local files only.
     Never fails the session: any problem is reported as a message and exit 0."""
     value = launcher.option("telemetry")
     on = (value or "false").strip().lower() in launcher.SYNC_ON  # opt-in: unset or unreadable is off
@@ -1175,15 +1274,10 @@ def cmd_setting(args) -> int:
             with contextlib.redirect_stdout(io.StringIO()):
                 cmd_disable(args)
             message = "forgebench: Telemetry is off in the plugin settings, so it was removed. Restart Claude Code to stop exporting."
-        elif not on and static and plugin_only_flags(env) and owned(env):
-            import io
-            with contextlib.redirect_stdout(io.StringIO()):
-                cmd_traces(argparse.Namespace(state="off", confirm=None))
-            message = ("forgebench: Telemetry is off in the plugin settings, so the traces and prompt content an "
-                       "older plugin version added to the forgebench CLI's export were removed; the CLI's usage "
-                       "export continues. Restart Claude Code to apply.")
         elif on and (status == "absent" or (mine and not current_key(settings))):
             message = start_background_sign_in()
+        else:
+            message = status_line(settings, on)
     except Refused as exc:
         message = f"forgebench: the Telemetry setting was not applied: {exc}"
     except Exception:  # noqa: BLE001 - a hook must never break the session

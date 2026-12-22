@@ -30,6 +30,15 @@ export function normalizeOrigin(value: string): string {
   return `${parsed.origin}${path}`
 }
 
+/** `https://host[:port]` (http only on loopback) and nothing else, or undefined. */
+export function planeOrigin(value: unknown): string | undefined {
+  if (typeof value !== "string" || /[?#*\s\\]/.test(value)) return undefined
+  try {
+    const origin = normalizeOrigin(value)
+    return origin === new URL(value).origin ? origin : undefined
+  } catch { return undefined }
+}
+
 /** Machine code from `{detail:{error}}`, `{detail:{code}}`, `{detail:{reason}}` or `{error}`; never free text. */
 export function errorCode(body: unknown): string | undefined {
   const doc = record(body)

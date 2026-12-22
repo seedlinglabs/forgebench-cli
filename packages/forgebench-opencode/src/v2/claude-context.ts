@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto"
 import type { Plugin } from "@opencode/plugin"
 import { record } from "../core/json.js"
+import type { Planes } from "../core/plane.js"
 import { createCredentialResolver } from "./auth.js"
 import type { GatewayOptions } from "./options.js"
 
@@ -11,7 +12,7 @@ const START = "<forgebench-opencode>"
  * installed before awaiting network I/O so concurrent first turns share one pin.
  * Storage survives plugin restart; failures pin identity only rather than changing a
  * cached prefix on a later turn. New sessions can recover from a failed fetch. */
-export async function registerClaudeContext(ctx: Plugin.Context, gateway: GatewayOptions) {
+export async function registerClaudeContext(ctx: Plugin.Context, gateway: GatewayOptions, planes?: Planes) {
   const credential = createCredentialResolver({ ...gateway, integration: ctx.integration })
   const pending = new Map<string, Promise<string>>()
   const pin = (key: string, load: () => Promise<string>): Promise<string> => {
@@ -42,7 +43,9 @@ export async function registerClaudeContext(ctx: Plugin.Context, gateway: Gatewa
         const identity = (version: number | "-", advice = "") =>
           `${START}\nForgeBench-OpenCode: session=${input.sessionID} parent=${parent ?? "-"} policy=${version}\n${parent || !advice ? "" : advice + "\n"}</forgebench-opencode>`
         try {
-          const response = await fetch(`${gateway.url}/v1/meta-harness/effective?harness=opencode`, {
+          const data = planes ? (await planes.route(key)).data : gateway.url
+          if (!data) return identity("-")
+          const response = await fetch(`${data}/v1/meta-harness/effective?harness=opencode`, {
             headers: { Authorization: `Bearer ${key}` }, signal: AbortSignal.timeout(3000), redirect: "error",
           })
           if (!response.ok) return identity("-")

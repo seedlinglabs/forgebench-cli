@@ -1,4 +1,8 @@
 import { randomUUID } from "node:crypto"
+import { errorCode } from "../core/backend.js"
+import { record, str } from "../core/json.js"
+import { REFUSED_CODE } from "../core/plane.js"
+import type { Planes, Route } from "../core/plane.js"
 import type { Plugin, Provider } from "@opencode/plugin"
 import { createCredentialResolver } from "./auth.js"
 import { CLIENT_REQUEST_HEADER, HARNESS_HEADER, PROVIDER_ID, SESSION_HEADER } from "./options.js"
@@ -23,6 +27,8 @@ export type GatewayDependencies = {
   /** Test seams for the discovery timings above. */
   firstDiscoveryMs?: number
   discoveryRetryMs?: number[]
+  /** Where model calls go. Absent: `gateway.url`. */
+  planes?: Planes
 }
 /**
  * Refreshes the model list after a credential event. `credentialChanged` (default true) hides the
@@ -71,7 +77,9 @@ export async function registerGateway(
   hooks: GatewayHooks = {},
 ): Promise<ModelRefresh> {
   const state = { models: gateway.models, conflict: false }
-  const baseURL = `${gateway.url}/v1`
+  // The address the provider names: the data plane once one is known, `url` otherwise.
+  let address = deps.planes?.current().data ?? gateway.url
+  const underForgebench = (target: string, ...others: string[]) => [gateway.url, address, ...others].some((base) => sameOrigin(target, base))
   const resolveCredential = createCredentialResolver({ url: gateway.url, apiKey: gateway.apiKey, integration: ctx.integration })
 
   const providerInfo: Provider.Info = {
@@ -79,21 +87,22 @@ export async function registerGateway(
     name: "Forgebench Gateway",
     activation: "enabled",
     package: "@opencode/ai/providers/openai-compatible",
-    settings: { baseURL },
+    settings: {},
     // No `apiKey` in settings: credentials are set on each physical HTTP send.
     headers: gateway.headers,
   }
   await ctx.provider.transform((editor) => {
+    const baseURL = `${address}/v1`
     const existing = editor.get?.(PROVIDER_ID)
     if (!existing) {
       state.conflict = false
       editor.add({
-        info: { ...providerInfo, settings: { ...providerInfo.settings }, headers: { ...providerInfo.headers } },
+        info: { ...providerInfo, settings: { baseURL }, headers: { ...providerInfo.headers } },
         models: state.models,
       })
     } else {
       const theirs = (existing.provider?.settings as { baseURL?: unknown } | undefined)?.baseURL
-      if (typeof theirs === "string" && !sameOrigin(theirs.replace(/\/+$/, ""), gateway.url)) {
+      if (typeof theirs === "string" && !underForgebench(theirs.replace(/\/+$/, ""))) {
         if (!state.conflict) hooks.onConflict?.("provider")
         state.conflict = true
         return
@@ -108,6 +117,27 @@ export async function registerGateway(
     // Authoritative source definitions for THIS provider only.
     editor.models.set(PROVIDER_ID, state.models)
   })
+
+  /** The route for this key, with the provider pointed at its data plane. */
+  const routeFor = async (key: string): Promise<Route> => {
+    if (!deps.planes) return { data: gateway.url, control: gateway.url }
+    const route = await deps.planes.route(key)
+    if (route.data && route.data !== address) {
+      address = route.data
+      await ctx.provider.reload?.()
+    }
+    return route
+  }
+
+  /** `routeFor`, refreshing the credential once if `whoami` rejects it: a browser sign-in may just have expired. */
+  const accepted = async (key: string): Promise<{ key: string; route: Route }> => {
+    const route = await routeFor(key)
+    if (!route.rejected) return { key, route }
+    const fresh = await resolveCredential.refresh().catch(() => undefined)
+    const next = fresh ? { key: fresh, route: await routeFor(fresh) } : { key, route }
+    if (next.route.rejected) deps.planes?.reject()
+    return next
+  }
 
   let lastCatalog: { key: string; models: GatewayOptions["models"] } | undefined
   // The configured fallback belongs to the key in use at startup, and only until the gateway answers
@@ -126,20 +156,32 @@ export async function registerGateway(
       await ctx.provider.reload?.()
     }
     if (!credential) return
-    fallbackKey ??= credential
+    const { key, route: { data, retry, why, rejected } } = await accepted(credential)
+    if (generation !== resolveCredential.generation()) return
+    // As a 401 from the catalog: the list is cleared, and the next credential event asks again.
+    if (rejected) {
+      lastCatalog = undefined
+      state.models = []
+      await ctx.provider.reload?.()
+      return
+    }
+    // Unknown: discovery retries in the background. Held: neither address is asked.
+    if (retry) throw new Error(why)
+    if (!data) return
+    fallbackKey ??= key
     // A transient failure restores what belongs to this key (its last catalog, or the configured
     // fallback while it is still the startup key) and is rethrown so refreshModels schedules a
     // bounded retry. 401/403 arrive as an empty catalog.
     let failure: unknown
-    const models = await fetchModels({ url: gateway.url, key: credential, ...(deps.models ?? {}) })
+    const models = await fetchModels({ url: data, key, ...(deps.models ?? {}) })
       .then(catalog => catalog.models, (error: unknown) => {
         failure = error ?? new Error("catalog fetch failed")
-        return lastCatalog?.models ?? (credential === fallbackKey && !fallbackSpent ? gateway.models : undefined)
+        return lastCatalog?.models ?? (key === fallbackKey && !fallbackSpent ? gateway.models : undefined)
       })
     if (generation !== resolveCredential.generation() || state.conflict) return
-    if (!failure && credential === fallbackKey) fallbackSpent = true
+    if (!failure && key === fallbackKey) fallbackSpent = true
     if (models) {
-      lastCatalog = { key: credential, models }
+      lastCatalog = { key, models }
       state.models = models
       await ctx.provider.reload?.()
     }
@@ -171,7 +213,7 @@ export async function registerGateway(
         if (name.toLowerCase() === "authorization") delete event.headers[name]
       }
       // Never attach the Forgebench key to a request headed anywhere else.
-      if (state.conflict || (event.baseURL !== undefined && !sameOrigin(event.baseURL.replace(/\/+$/, ""), gateway.url))) return
+      if (state.conflict || (event.baseURL !== undefined && !underForgebench(event.baseURL.replace(/\/+$/, "")))) return
       if (typeof event.sessionID === "string") event.headers[SESSION_HEADER] = event.sessionID
       // OpenCode v2 exposes the active agent here but does not send its name upstream.
       for (const name of Object.keys(event.headers)) {
@@ -198,13 +240,49 @@ export async function registerGateway(
     async (event) => {
       if (event.model?.providerID !== PROVIDER_ID) return
       event.request.headers.delete("authorization")
-      if (state.conflict || !sameOrigin(event.request.url, gateway.url)) return
-      const generation = resolveCredential.generation()
-      const credential = await resolveCredential().catch(() => undefined)
-      if (credential && generation === resolveCredential.generation()) event.request.headers.set("authorization", `Bearer ${credential}`)
+      const target = event.request.url
+      const before = address
+      if (state.conflict || !underForgebench(target)) return
+      let generation = resolveCredential.generation()
+      let credential = await resolveCredential().catch(() => undefined)
+      // A throw here stops the call, so the body never leaves for the wrong address.
+      // Without a key the workspace, and so its address, is unknown.
+      if (!credential) throw new Error("Connect Forgebench first (/connect). Nothing was sent.")
+      const { key, route } = await accepted(credential)
+      // A refresh may have announced the new credential, which moves the generation on.
+      if (key !== credential) { credential = key; generation = resolveCredential.generation() }
+      const data = route.data
+      if (!data) throw new Error(route.why ?? "Your ForgeBench deployment's address is not known. Nothing was sent.")
+      if (!sameOrigin(target, data)) {
+        if (underForgebench(target, before)) throw new Error(`Your workspace's data goes to ${data}. Nothing was sent. Send your message again.`)
+        return
+      }
+      if (generation === resolveCredential.generation()) event.request.headers.set("authorization", `Bearer ${credential}`)
     },
     { providerID: PROVIDER_ID },
   )
+  if (deps.planes) {
+    const planes = deps.planes
+    await ctx.session.hook(
+      "http.response",
+      async (event) => {
+        if (event.model?.providerID !== PROVIDER_ID || event.response.status !== 403 || !underForgebench(event.request.url)) return
+        const body: unknown = await event.response.clone().json().catch(() => undefined)
+        if (errorCode(body) !== REFUSED_CODE) return
+        const key = event.request.headers.get("authorization")?.replace(/^Bearer /, "")
+        const route = key ? await planes.refused(key) : undefined
+        if (route?.data && route.data !== address) {
+          address = route.data
+          await ctx.provider.reload?.()
+        }
+        const doc = record(body)
+        const said = str(record(doc.error).message) ?? str(record(doc.detail).message) ?? str(doc.message) ?? "This workspace's data goes to its own ForgeBench deployment."
+        const next = route?.why ?? (route?.data ? `Your next request goes to ${route.data}.` : "")
+        event.response = Response.json({ error: { code: REFUSED_CODE, type: REFUSED_CODE, message: `${said} It was not sent again. ${next}`.trim() } }, { status: 403 })
+      },
+      { providerID: PROVIDER_ID },
+    )
+  }
   await ctx.session.hook(
     "retry",
     async (event) => {

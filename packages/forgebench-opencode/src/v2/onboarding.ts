@@ -43,6 +43,8 @@ export async function registerOnboarding(
   reportingEnabled: boolean,
   installId: () => Promise<string>,
   oauth: OnboardingDependencies = {},
+  /** Where the browser signs in: the control plane. Credentials stay keyed to the configured `url`. */
+  signInAt: () => string = () => gateway.url,
 ): Promise<void> {
   if (gateway.auth === "none") return
   await integration.transform((editor) => {
@@ -54,7 +56,7 @@ export async function registerOnboarding(
           const { startSignIn: start, ...rest } = oauth
           const session = await (start ?? startSignIn)({
             currentAccess: () => currentAccess(integration, gateway.url),
-            ...rest, url: gateway.url, installId: await installId(),
+            ...rest, url: signInAt(), installId: await installId(),
           })
           // The host opens `session.url` in the browser; the loopback listener finishes the flow.
           return {

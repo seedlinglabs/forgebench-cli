@@ -103,7 +103,7 @@ test("explicit disconnect clears the last good credential", async () => {
   conn.state.credential = undefined
   await changed()
   const event = { model, request: new Request(url + "/v1/chat/completions", { headers: { authorization: "Bearer stale" } }) }
-  await hook("http.request")(event)
+  await assert.rejects(hook("http.request")(event), /Connect Forgebench first/)
   assert.equal(event.request.headers.get("authorization"), null)
 })
 

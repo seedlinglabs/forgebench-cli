@@ -1,4 +1,5 @@
 import { registerClaudeContext } from "./claude-context.js"
+import { installTrust } from "../core/trust.js"
 import { createRequire } from "node:module"
 import type { Plugin } from "@opencode/plugin"
 import { registerGateway } from "./gateway.js"
@@ -7,6 +8,8 @@ import { registerOnboarding } from "./onboarding.js"
 import type { OnboardingDependencies } from "./onboarding.js"
 import { resolveOptions } from "./options.js"
 import { createInstallId } from "./identity.js"
+import { createPlanes } from "../core/plane.js"
+import { PROVIDER_ID } from "./options.js"
 import { createReporting } from "./reporting.js"
 import type { ReportingDependencies } from "./reporting.js"
 
@@ -15,6 +18,26 @@ const REFRESH_EVENT = /^(credential\.(updated|switched|removed)|integration\.upd
 export type PluginDependencies = GatewayDependencies & {
   oauth?: OnboardingDependencies
   reporting?: ReportingDependencies
+}
+
+/** A held data plane address is logged and shown on the connection; once per message. */
+function planeNotices(ctx: Plugin.Context) {
+  let told: string | undefined
+  let heard = false
+  return (message: string | undefined) => {
+    const first = !heard
+    if (!first && message === told) return
+    heard = true
+    told = message
+    if (message) console.warn(JSON.stringify({ component: "forgebench.data_plane", message }))
+    void (async () => {
+      // A hold saved by an earlier run is cleared; without one there is nothing to undo.
+      if (first && !message && !(await ctx.storage.get("data-plane-status"))) return
+      await ctx.storage.set("data-plane-status", message ?? null)
+      const connection = await ctx.integration.connection.active(PROVIDER_ID)
+      if (connection) await ctx.integration.connection.status({ integrationID: PROVIDER_ID, connection, status: message ? { status: "needs_auth", message } : undefined })
+    })().catch(() => {})
+  }
 }
 
 function packageVersion(): string {
@@ -33,14 +56,30 @@ export async function setup(ctx: Plugin.Context, deps: PluginDependencies = {}):
   const { gateway, reporting, mcp } = resolved
   if (!gateway && !reporting && !mcp) return
 
-  const context = resolved.claudeAgentContext && gateway ? await registerClaudeContext(ctx, gateway) : undefined
+  // Before the first request: sign-in, model discovery and reporting may sit behind a private CA.
+  // The set grows as addresses become known: a data plane `whoami` names, or the control plane it confirms.
+  const trusted = new Set<string>()
+  const trust = (address: string) => { trusted.add(new URL(address).origin) }
+  trust(resolved.url)
+  if (resolved.dataPlane) trust(resolved.dataPlane.url)
+  installTrust(trusted)
+  const planes = gateway || reporting ? createPlanes({
+    url: resolved.url,
+    dataPlane: resolved.dataPlane,
+    mcpOrigin: resolved.mcpOrigin,
+    store: ctx.storage,
+    fetchImpl: deps.models?.fetchImpl ?? deps.reporting?.fetchImpl,
+    tell: planeNotices(ctx),
+    trust,
+  }) : undefined
+  const context = resolved.claudeAgentContext && gateway ? await registerClaudeContext(ctx, gateway, planes) : undefined
   const installId = deps.reporting?.installId ?? createInstallId(ctx.storage)
   const conflicts = (what: string) => { void ctx.storage.set(`config-conflict:${what}`, true).catch(() => {}) }
 
   let refreshModels: ModelRefresh | undefined
   if (gateway) {
-    refreshModels = await registerGateway(ctx, gateway, deps, { onConflict: conflicts })
-    await registerOnboarding(ctx.integration, gateway, reporting !== undefined, installId, deps.oauth)
+    refreshModels = await registerGateway(ctx, gateway, { ...deps, planes }, { onConflict: conflicts })
+    await registerOnboarding(ctx.integration, gateway, reporting !== undefined, installId, deps.oauth, () => planes?.current().control ?? gateway.url)
   }
   if (mcp) {
     await ctx.mcp.transform((editor) => {
@@ -52,7 +91,7 @@ export async function setup(ctx: Plugin.Context, deps: PluginDependencies = {}):
   }
 
   const report = reporting
-    ? createReporting(ctx, { ...reporting, url: resolved.url }, { sdkVersion: packageVersion(), installId, ...deps.reporting })
+    ? createReporting(ctx, { ...reporting, url: resolved.url }, { sdkVersion: packageVersion(), installId, planes, ...deps.reporting })
     : undefined
   await report?.registerToolHooks()
   if (!report && !refreshModels) return context ? () => context.dispose() : undefined

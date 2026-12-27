@@ -107,7 +107,7 @@ export async function redeemCode({ url, code, verifier, fetchImpl = globalThis.f
 /** GET /v1/auth/whoami: the authenticated tenant and identity behind a credential. */
 export async function whoami(url: string, key: string, fetchImpl: typeof fetch, timeoutMs = CONNECT_TIMEOUT_MS) {
   const doc = await request(trimUrl(url), "/v1/auth/whoami", key, undefined, { fetchImpl, timeoutMs })
-  return { tenantId: typeof doc.tenant_id === "string" ? doc.tenant_id : undefined, identityId: typeof doc.identity_id === "string" ? doc.identity_id : undefined }
+  return { tenantId: typeof doc.tenant_id === "string" ? doc.tenant_id : undefined, identityId: typeof doc.identity_id === "string" ? doc.identity_id : undefined, doc }
 }
 
 export type SignInOptions = ApiOptions & {

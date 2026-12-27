@@ -67,7 +67,8 @@ defaults. Claude Agent context defaults off; other features default on; an expli
 
 | Option | Use |
 | --- | --- |
-| `url` | Deployment origin (default `https://api.forgebench.ai`). Must be `https` (plain `http` only on loopback); anything else disables every network feature. |
+| `url` | The control plane: sign-in and MCP, and models and reporting when there is no data plane (default `https://api.forgebench.ai`). Must be `https` (plain `http` only on loopback); anything else disables every network feature. |
+| `dataPlaneUrl` | The data plane, for models and reporting, as `https://host[:port]` (else `FORGEBENCH_DATA_PLANE_URL`). See below. |
 | `claudeAgentContext` | `true` opts Claude Agent primary sessions into client-side delegation advice and identity. Requires `gateway`. Pinned per session; off or unavailable policy pins identity without advice. Children receive identity only. Gateway-funded models are unaffected. |
 | `gateway` | Register the `forgebench` provider, model discovery and per-request credentials. |
 | `auth` | Which `/connect` methods are offered: `"auto"` (default) and `"key"` offer the gateway key only, `"oauth"` offers browser sign-in only, `"none"` offers neither. |
@@ -81,8 +82,43 @@ defaults. Claude Agent context defaults off; other features default on; an expli
 | `headers` | Extra routing headers on the provider. `Authorization` is ignored. |
 | `executable` | Accepted for old configs and ignored. |
 
+## Data plane
+
+A workspace that runs its own ForgeBench data plane has two addresses. Model calls, the catalog, session
+reports and traces go to the data plane; sign-in, MCP and capture policy stay on `url`. Without a data plane
+both are `url`.
+
+The plugin takes the data plane from `dataPlaneUrl`, then `FORGEBENCH_DATA_PLANE_URL`, then the address it saved
+earlier, then what `GET <url>/v1/auth/whoami` says. It never sends to one address what belongs to the other, and
+when it cannot tell, it sends nothing:
+
+| Situation | What happens |
+| --- | --- |
+| `whoami` lists no data plane, or the server predates them | Everything goes to `url`. |
+| `whoami` cannot say, or cannot be reached (a `403` included), and no address is known | Model calls fail, reports queue, and it is asked again. |
+| `url` is a deployment without `whoami` (HTTP 404) and `mcpUrl` names another host | Models go to `url`. No report is sent. |
+| No key is connected | Model calls fail: connect first. |
+| `whoami` rejects the key (401), also after one credential refresh | Nothing is sent, whatever address is saved: connect again. |
+| The data plane has no usable address | Nothing is sent. An administrator has to fix it. |
+| The listed address changed, or the data plane disappeared | Nothing is sent until `dataPlaneUrl` names the address to use. |
+| `dataPlaneUrl` differs from the listed address | Nothing is sent. The option is never overridden. |
+| `url` is itself the data plane | Models work. Reports wait until `url` names the control plane (or `mcpUrl` already does). |
+| 403 `workspace_on_data_plane` | `whoami` is read once more, nothing is resent, and the message says what to confirm. |
+
+Since 0.3.0, the plugin needs `whoami` to answer before it sends model calls, unless a data plane address is configured or saved. A "no data plane" answer is checked again after five minutes.
+
+To confirm an address, set `dataPlaneUrl` to it. To go back to `url` after a data plane is removed, set `dataPlaneUrl` to `url`, restart OpenCode, then remove it: a `dataPlaneUrl` equal to `url` sends nothing while a data plane is listed. The reason
+for a hold is logged and shown on the Forgebench connection.
+
 If your config already defines a `forgebench` provider for a different host, the plugin leaves it exactly
 as it is, does not send it any Forgebench credential, and records the conflict in plugin storage.
+
+## Company certificate authority
+
+The plugin's own requests (sign-in, model discovery, reporting), to `url` and to the data plane, trust the OS
+store and the PEM file named by `FORGEBENCH_CA_BUNDLE`. OpenCode sends model requests itself, so start OpenCode with
+`NODE_EXTRA_CA_CERTS` set to the same file (or `NODE_USE_SYSTEM_CA=1` for a CA in the OS store).
+Certificate checks are never turned off.
 
 OpenCode waits up to 15 seconds at startup for the gateway catalog. A successful
 response replaces the configured list, including when there are zero eligible
@@ -113,7 +149,7 @@ A credential stored for another deployment is never used.
 ## What is sent, and when
 
 - **Gateway:** `Authorization`, `X-Forgebench-Session-Id`, `X-Forgebench-Harness: opencode` and a fresh
-  `X-Client-Request-Id` go only to the configured deployment. Budgets, model policy, metering and audit
+  `X-Client-Request-Id` go only to the data plane (`url` when there is none). Budgets, model policy, metering and audit
   stay server-side, and usage is measured at the gateway. The plugin never uploads token usage, so
   nothing is counted twice.
 - **Sessions:** on session start and end, `POST /v1/sessions/meta` with the full native session id,

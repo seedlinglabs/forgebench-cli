@@ -4,7 +4,8 @@ import type { Json } from "./json.js"
 import type { KeyValueStore } from "./store.js"
 
 export type JobKind = "meta" | "observations" | "task"
-export type Binding = { credential: string; principal?: string }
+/** `plane`: captured while a data plane kept this workspace's reports. */
+export type Binding = { credential: string; principal?: string; plane?: boolean }
 export type Job = {
   binding?: Binding
   key: string
@@ -97,5 +98,5 @@ function parseBinding(value: unknown): Binding | undefined {
   const doc = record(value)
   if (typeof doc.credential !== "string" || !/^[a-f0-9]{32}$/.test(doc.credential)) return undefined
   if (doc.principal !== undefined && (typeof doc.principal !== "string" || !/^[a-f0-9]{64}$/.test(doc.principal))) return undefined
-  return { credential: doc.credential, ...(typeof doc.principal === "string" ? { principal: doc.principal } : {}) }
+  return { credential: doc.credential, ...(typeof doc.principal === "string" ? { principal: doc.principal } : {}), ...(doc.plane === true ? { plane: true } : {}) }
 }

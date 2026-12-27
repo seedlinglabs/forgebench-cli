@@ -2,6 +2,7 @@ import { reportingBoundary } from "./reporting-boundary.js"
 import type { Plugin } from "@opencode/plugin"
 import { createDelivery } from "../core/delivery.js"
 import type { DeliveryDeps } from "../core/delivery.js"
+import type { Planes } from "../core/plane.js"
 import { isNativeSessionId, spanId, traceId } from "../core/idempotency.js"
 import { record } from "../core/json.js"
 import type { Json } from "../core/json.js"
@@ -27,6 +28,7 @@ export type ReportingDependencies = {
   sdkVersion?: string
   installId?: () => Promise<string>
   rpcTimeoutMs?: number
+  planes?: Planes
 }
 
 const START_EVENT = /^session\.created$/
@@ -81,6 +83,7 @@ export function createReporting(ctx: ReportingContext, options: ReportingOptions
   }
   const delivery = createDelivery({
     url: options.url,
+    planes: deps.planes,
     store,
     deviceId: installId,
     reportingKey: () => boundary.call(() => reportingKey(ctx.integration, options.url)).catch(() => undefined),

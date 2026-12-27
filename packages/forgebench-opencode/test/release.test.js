@@ -13,15 +13,15 @@ import {
 import { checkPublished, checkNewer } from "../scripts/check-published.mjs"
 
 const PKG = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..")
-// The OpenCode and plugin release jobs live in release-packages.yml (prefixed opencode-*
-// and plugin-*); push.yml calls it per package and holds each package's concurrency group.
-const RELEASES_WF = path.resolve(PKG, "../../.github/workflows/release-packages.yml")
-const PUSH_WF = path.resolve(PKG, "../../.github/workflows/push.yml")
+// The OpenCode and plugin release jobs live in release-plugins.yml (plugin-sync, then opencode-*),
+// which also holds the OpenCode concurrency group.
+const RELEASES_WF = path.resolve(PKG, "../../.github/workflows/release-plugins.yml")
+const PUSH_WF = RELEASES_WF
 const SYNC_WF = RELEASES_WF
 const PLUGIN_WF = RELEASES_WF
 const section = (y, from, to) => y.slice(y.indexOf(from), to && y.indexOf(to) > y.indexOf(from) ? y.indexOf(to) : undefined)
 const openCodeJobs = () => section(fs.readFileSync(SYNC_WF, "utf8"), "  opencode-validate:")
-const pluginJobs = () => section(fs.readFileSync(PLUGIN_WF, "utf8"), "  plugin-validate:", "  opencode-validate:")
+const pluginJobs = () => section(fs.readFileSync(PLUGIN_WF, "utf8"), "  plugin-sync:", "  opencode-validate:")
 const IS_SOURCE = JSON.parse(fs.readFileSync(path.join(PKG, "package.json"), "utf8")).private === true && fs.existsSync(SYNC_WF)
 const SRC = { skip: !IS_SOURCE && "monorepo source only" }
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), "fb-oc-rel-"))
@@ -264,7 +264,7 @@ test("check-published CLI exit codes: 0 published, 3 not-published, 4 unverifiab
 })
 
 const WORKFLOWS = [path.join(PKG, "publisher/publish-opencode-plugin.yml"), SYNC_WF].filter((f) => fs.existsSync(f))
-// release-packages.yml holds every package; these checks cover the OpenCode jobs, as when they had their own file.
+// release-plugins.yml holds both plugins; these checks cover the OpenCode jobs, as when they had their own file.
 const workflowText = (f) => (f === SYNC_WF ? openCodeJobs() : fs.readFileSync(f, "utf8"))
 
 test("no workflow interpolates inputs or event data inside a run block", () => {

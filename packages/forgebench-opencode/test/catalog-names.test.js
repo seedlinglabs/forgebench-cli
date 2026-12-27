@@ -4,7 +4,7 @@ import { parseCatalog } from "../dist/core/catalog.js"
 import { DEFAULT_CONTEXT, DEFAULT_OUTPUT, fetchModels, toCatalog } from "../dist/v2/models.js"
 import { setup } from "../dist/v2/plugin.js"
 import { PROVIDER_ID } from "../dist/v2/options.js"
-import { fakeConnection, fakeCtx } from "./helpers.js"
+import { fakeConnection, fakeCtx, withWhoami } from "./helpers.js"
 
 const KEY = "fbk_names"
 const PROSE = "Openai via OpenRouter (synced catalog, not benchmarked). Key supplied from your tenant vault."
@@ -112,7 +112,7 @@ test("model discovery keeps usable rows when optional token limits are malformed
 test("a catalog slower than the old 3 s window is ready when setup returns", async () => {
   const { ctx, providers } = fakeCtx(options)
   const slow = async () => { await sleep(80); return Response.json(live) }
-  const cleanup = await setup(ctx, { models: { fetchImpl: slow }, firstDiscoveryMs: 1000 })
+  const cleanup = await setup(ctx, { models: { fetchImpl: withWhoami(slow) }, firstDiscoveryMs: 1000 })
   assert.deepEqual(ids(providers), ["live-model"])
   await cleanup?.()
 })
@@ -120,7 +120,7 @@ test("a catalog slower than the old 3 s window is ready when setup returns", asy
 test("a catalog slower than the startup wait still replaces the fallback list when it lands", async () => {
   const { ctx, providers } = fakeCtx(options)
   const slow = async () => { await sleep(80); return Response.json(live) }
-  const cleanup = await setup(ctx, { models: { fetchImpl: slow }, firstDiscoveryMs: 10 })
+  const cleanup = await setup(ctx, { models: { fetchImpl: withWhoami(slow) }, firstDiscoveryMs: 10 })
   assert.deepEqual(ids(providers), ["stale-model"])
   await sleep(150)
   assert.deepEqual(ids(providers), ["live-model"])
@@ -131,7 +131,7 @@ test("a failed discovery retries in the background until the catalog loads", asy
   const { ctx, providers } = fakeCtx(options)
   let calls = 0
   const flaky = async () => { calls += 1; if (calls < 3) throw new Error("gateway timeout"); return Response.json(live) }
-  const cleanup = await setup(ctx, { models: { fetchImpl: flaky }, firstDiscoveryMs: 10, discoveryRetryMs: [10, 10, 10] })
+  const cleanup = await setup(ctx, { models: { fetchImpl: withWhoami(flaky) }, firstDiscoveryMs: 10, discoveryRetryMs: [10, 10, 10] })
   for (let i = 0; i < 50 && !providers.get(PROVIDER_ID).models.has("live-model"); i++) await sleep(10)
   assert.deepEqual(ids(providers), ["live-model"])
   assert.equal(calls, 3)
@@ -142,7 +142,7 @@ test("a rejected key is not retried, and unload stops pending retries", async ()
   const rejected = fakeCtx(options)
   let denied = 0
   const unauthorized = async () => { denied += 1; return new Response('{"detail":"bad key"}', { status: 401 }) }
-  const cleanupRejected = await setup(rejected.ctx, { models: { fetchImpl: unauthorized }, firstDiscoveryMs: 10, discoveryRetryMs: [5, 5, 5] })
+  const cleanupRejected = await setup(rejected.ctx, { models: { fetchImpl: withWhoami(unauthorized) }, firstDiscoveryMs: 10, discoveryRetryMs: [5, 5, 5] })
   await sleep(60)
   assert.equal(denied, 1)
   await cleanupRejected?.()
@@ -150,7 +150,7 @@ test("a rejected key is not retried, and unload stops pending retries", async ()
   const unloaded = fakeCtx(options)
   let tries = 0
   const down = async () => { tries += 1; throw new Error("down") }
-  const cleanup = await setup(unloaded.ctx, { models: { fetchImpl: down }, firstDiscoveryMs: 10, discoveryRetryMs: [30, 30] })
+  const cleanup = await setup(unloaded.ctx, { models: { fetchImpl: withWhoami(down) }, firstDiscoveryMs: 10, discoveryRetryMs: [30, 30] })
   await cleanup?.()
   await sleep(100)
   assert.equal(tries, 1)

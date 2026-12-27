@@ -3,10 +3,10 @@ import { afterEach, test } from "node:test"
 import { setup } from "../dist/v2/plugin.js"
 import { delegationHeaders } from "../dist/v2/gateway.js"
 import { PROVIDER_ID } from "../dist/v2/options.js"
-import { fakeCtx } from "./helpers.js"
+import { fakeCtx, withWhoami } from "./helpers.js"
 
 const KEY = "fbk_secret_value"
-const OFFLINE = { models: { fetchImpl: () => Promise.reject(new Error("offline")) }, reporting: { autoRetry: false } }
+const OFFLINE = { models: { fetchImpl: withWhoami(() => Promise.reject(new Error("offline"))) }, reporting: { autoRetry: false } }
 const ID = "5f0c2a8e-4b1d-4c7a-9e2f-0a1b2c3d4e5f"
 const NAMES = ["FORGEBENCH_DELEGATION_ID", "FORGEBENCH_PARENT_HARNESS", "FORGEBENCH_PARENT_SESSION_ID", "FORGEBENCH_ROLE"]
 const saved = Object.fromEntries(NAMES.map((name) => [name, process.env[name]]))

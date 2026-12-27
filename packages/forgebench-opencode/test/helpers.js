@@ -119,6 +119,11 @@ export function fakeConnection(initial) {
   }
 }
 
+/** Answers `whoami` as a server without data planes does; every other request goes to `fetchImpl`. */
+export const withWhoami = (fetchImpl) => async (input, init) => (String(input).endsWith("/v1/auth/whoami")
+  ? Response.json({ tenant_id: "tenant-1", identity_id: "person-1" })
+  : fetchImpl(input, init))
+
 /** Fake Forgebench backend over fetch: records requests, answers from a handler table. */
 export function fakeBackend(handlers = {}) {
   const calls = []

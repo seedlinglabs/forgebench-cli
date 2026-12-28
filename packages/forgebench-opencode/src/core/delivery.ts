@@ -8,24 +8,30 @@ import {
 } from "./proposed.js"
 import type { TaskDeclaration } from "./proposed.js"
 import { whoami } from "./oauth.js"
+import { REFUSED_CODE } from "./plane.js"
+import type { Planes, Route } from "./plane.js"
 import { DeliveryQueue, backoff } from "./queue.js"
 import type { Job } from "./queue.js"
 import type { KeyValueStore } from "./store.js"
 
 export const SOURCE = "opencode"
 const FEATURE_RETRY_MS = 60 * 60 * 1000
+const PLANE_RETRY_MS = 5 * 60 * 1000
 const BATCH = 10
 const POLICY_MODES = new Set(["legacy", "local", "both", "otel", "off"])
 
 export type DeliveryState =
   | "idle" | "delivered" | "needs-sign-in" | "auth-paused" | "capture-off" | "refused" | "retrying"
   | "backpressure" | "waiting-backend-contract" | "traces-unsupported" | "tasks-unsupported" | "task-rejected"
-  | "plan-required" | "principal-held"
+  | "plan-required" | "principal-held" | "plane-held"
 export type DeliveryStatus = { state: DeliveryState; at: number; status?: number; code?: string; session_id?: string; held_jobs?: number }
 
 export type DeliveryOptions = { context: boolean; traces: boolean; tasks: boolean; sdkVersion: string }
 export type DeliveryDeps = {
+  /** The configured deployment: the control plane, and the namespace of the spool. */
   url: string
+  /** Where reports and capture policy go. Absent: everything goes to `url`. */
+  planes?: Pick<Planes, "learn" | "unanswered" | "refused">
   store: KeyValueStore
   deviceId: () => Promise<string>
   /** Re-resolved before every upload; principal binding separately fences queued data. */
@@ -56,6 +62,7 @@ export function createDelivery(deps: DeliveryDeps) {
   let chain: Promise<void> = Promise.resolve()
   let timer: ReturnType<typeof setTimeout> | undefined
   let disposed = false
+  let toldNoTasks = false
 
   const setStatus = async (state: DeliveryState, extra: Omit<DeliveryStatus, "state" | "at"> = {}) => {
     await deps.store.set("status", { state, at: now(), ...extra } as Json).catch(() => {})
@@ -64,13 +71,18 @@ export function createDelivery(deps: DeliveryDeps) {
     const value = await deps.store.get("auth-paused")
     return typeof value === "string" ? value : undefined
   }
+  const fixed: Route = { data: deps.url, control: deps.url }
+  /** A data plane apart from the control plane keeps this workspace's reports. Unanswered is not "yes". */
+  const onPlane = (route: Route) => route.control !== undefined && route.data !== route.control
   const featureOff = async (name: string) => Number(await deps.store.get(`off:${name}`)) > now()
   const markOff = (name: string) => deps.store.set(`off:${name}`, now() + FEATURE_RETRY_MS)
 
-  async function principalOf(key: string): Promise<string> {
+  /** The key's owner, and where its reports go, from one `whoami`. */
+  async function principalOf(key: string): Promise<{ principal: string; route: Route }> {
     const identity = await whoami(deps.url, key, deps.fetchImpl ?? globalThis.fetch, deps.timeoutMs)
+    const route = deps.planes ? await deps.planes.learn(key, identity.doc) : fixed
     if (!identity.tenantId || !identity.identityId) throw new Error("Reporting credential has no owning person")
-    return digest([identity.tenantId, identity.identityId])
+    return { principal: digest([identity.tenantId, identity.identityId]), route }
   }
 
   async function enqueue(kind: "meta" | "observations" | "task", slotId: string, payload: Json) {
@@ -80,32 +92,36 @@ export function createDelivery(deps: DeliveryDeps) {
     const credential = ownerOf(deps.url, key)
     // Offline capture remains bound to this exact key. Only that key can establish
     // its principal later; an arbitrary replacement key cannot claim the job.
-    const principal = await principalOf(key).catch(() => undefined)
-    const binding = { credential, ...(principal ? { principal } : {}) }
+    const identity = await principalOf(key).catch(() => undefined)
+    const principal = identity?.principal
+    const route = identity?.route ?? await deps.planes?.unanswered(key)
+    const plane = route ? onPlane(route) : false
+    const binding = { credential, ...(principal ? { principal } : {}), ...(plane ? { plane } : {}) }
     const result = await queue.put(owner, kind, DeliveryQueue.slot(kind, digest([principal ?? credential, slotId])), payload, binding)
     if (result === "full") await setStatus("backpressure")
   }
 
-  async function policy(key: string, deviceId: string) {
-    const doc = await request(deps.url, `/v1/sessions/capture-policy?source=${SOURCE}&device_id=${encodeURIComponent(deviceId)}`, key, undefined, http)
+  /** Capture policy is configuration: it is read from, and acknowledged to, the control plane. */
+  async function policy(control: string, key: string, deviceId: string) {
+    const doc = await request(control, `/v1/sessions/capture-policy?source=${SOURCE}&device_id=${encodeURIComponent(deviceId)}`, key, undefined, http)
     const effective = record(doc.effective)
     const mode = String(effective.mode)
     if (!POLICY_MODES.has(mode)) throw new Error("Capture policy is unavailable")
     const revision = Number(effective.revision) || 0
     if (mode !== "legacy" && revision > 0 && (await deps.store.get("policy-ack")) !== revision) {
       try {
-        await request(deps.url, "/v1/sessions/capture-policy/ack", key, { revision, source: SOURCE, device_id: deviceId, mode, status: "applied" }, http)
+        await request(control, "/v1/sessions/capture-policy/ack", key, { revision, source: SOURCE, device_id: deviceId, mode, status: "applied" }, http)
         await deps.store.set("policy-ack", revision)
       } catch {}
     }
     return mode
   }
 
-  async function deliver(job: Job, key: string, deviceId: string, mode: string): Promise<"done" | "stop"> {
+  async function deliver(job: Job, key: string, deviceId: string, mode: string, route: Route & { data: string }): Promise<"done" | "stop"> {
     const payload = record(job.payload)
     if (job.kind === "meta") {
       const session = record(payload.session)
-      const result = await request(deps.url, "/v1/sessions/meta", key, nativeMetaBody(deviceId, [session as Json]), http)
+      const result = await request(route.data, "/v1/sessions/meta", key, nativeMetaBody(deviceId, [session as Json]), http)
       // Under OTel capture an old server skips context silently: that is not delivery.
       if (mode === "otel" && !nativeContextAcknowledged(result)) {
         await queue.defer(job, FEATURE_RETRY_MS, false)
@@ -128,7 +144,7 @@ export function createDelivery(deps: DeliveryDeps) {
     if (job.kind === "observations") {
       if (!deps.options.traces || (await featureOff("observations"))) { await queue.ack(job); return "done" }
       try {
-        const result = await request(deps.url, "/v1/observations/batch", key, payload.body, http)
+        const result = await request(route.data, "/v1/observations/batch", key, payload.body, http)
         if (!observationsReceipt(result)) throw new BackendError(422, "capture_unsupported")
       } catch (error) {
         if (error instanceof BackendError && UNSUPPORTED_STATUSES.has(error.status)) {
@@ -144,8 +160,16 @@ export function createDelivery(deps: DeliveryDeps) {
     }
     // task declaration
     if (!deps.options.tasks || (await featureOff("tasks"))) { await queue.ack(job); return "done" }
+    // Session value has no home on a data plane: the declaration is skipped, not sent to either address.
+    if (onPlane(route)) {
+      if (!toldNoTasks) console.warn(JSON.stringify({ component: "forgebench.reporter", code: "feature_not_on_data_plane", message: "Task declarations are not available on your ForgeBench deployment; skipped." }))
+      toldNoTasks = true
+      await queue.ack(job)
+      await setStatus("tasks-unsupported", { code: "feature_not_on_data_plane" })
+      return "done"
+    }
     try {
-      await declareTask(deps.url, key, payload.declaration as TaskDeclaration, http)
+      await declareTask(route.data, key, payload.declaration as TaskDeclaration, http)
     } catch (error) {
       // A refusal that names a reason (unknown task, ambiguous, not connected) concerns this one
       // declaration. Only a bare 403/404/405 means the endpoint itself is missing.
@@ -174,8 +198,8 @@ export function createDelivery(deps: DeliveryDeps) {
     const queueOwner = queueOwnerOf(deps.url, await deps.deviceId())
     const pending = await queue.list(queueOwner)
     if (!pending.length) return
-    let principal: string
-    try { principal = await principalOf(key) } catch (error) {
+    let identity: { principal: string; route: Route }
+    try { identity = await principalOf(key) } catch (error) {
       // Identity endpoint refusals must never terminally acknowledge context.
       if (failureKind(error) === "auth") {
         await deps.store.set("auth-paused", owner)
@@ -184,9 +208,18 @@ export function createDelivery(deps: DeliveryDeps) {
       await setStatus("principal-held", { code: "identity_unavailable", held_jobs: pending.length })
       return
     }
-    const belongs = (job: Job) => job.binding?.principal
+    const { principal, route } = identity
+    const { data, control } = route
+    // Nothing is reported until both addresses are settled.
+    if (!data || !control) {
+      for (const job of pending.filter(job => queue.expired(job))) await queue.ack(job)
+      await setStatus("plane-held", { held_jobs: pending.filter(job => !queue.expired(job)).length })
+      return
+    }
+    // What was queued for a data plane is never posted to the control plane.
+    const belongs = (job: Job) => (!job.binding?.plane || onPlane(route)) && (job.binding?.principal
       ? job.binding.principal === principal
-      : job.binding?.credential === owner
+      : job.binding?.credential === owner)
     // Held work is never posted under another principal; past its age it is dropped
     // locally like any expired job, so held spool cannot pin queue capacity.
     for (const job of pending.filter(job => !belongs(job) && queue.expired(job))) await queue.ack(job)
@@ -206,9 +239,9 @@ export function createDelivery(deps: DeliveryDeps) {
     let deviceId: string
     try {
       deviceId = await deps.deviceId()
-      mode = await policy(key, deviceId)
+      mode = await policy(control, key, deviceId)
     } catch (error) {
-      await handleFailure(error, owner, jobs)
+      await handleFailure(error, key, jobs)
       return
     }
     if (mode === "off") {
@@ -222,9 +255,9 @@ export function createDelivery(deps: DeliveryDeps) {
       if (!current || ownerOf(deps.url, current) !== owner) return
       if (queue.expired(job)) { await queue.ack(job); await setStatus("refused", { code: "expired" }); continue }
       try {
-        await deliver(job, key, deviceId, mode)
+        await deliver(job, key, deviceId, mode, { data, control })
       } catch (error) {
-        const keepGoing = await handleFailure(error, owner, [job])
+        const keepGoing = await handleFailure(error, key, [job])
         if (!keepGoing) return
       }
     }
@@ -232,7 +265,8 @@ export function createDelivery(deps: DeliveryDeps) {
   }
 
   /** Returns true when later jobs may still be attempted this pass. */
-  async function handleFailure(error: unknown, owner: string, failed: Job[]): Promise<boolean> {
+  async function handleFailure(error: unknown, key: string, failed: Job[]): Promise<boolean> {
+    const owner = ownerOf(deps.url, key)
     const kind = failureKind(error)
     const status = error instanceof BackendError ? error.status : undefined
     const code = error instanceof BackendError ? error.code : undefined
@@ -241,6 +275,13 @@ export function createDelivery(deps: DeliveryDeps) {
       await deps.store.set("auth-paused", owner)
       await setStatus("auth-paused", { status: 401 })
       deps.onAuthFailure?.()
+      return false
+    }
+    if (status === 403 && code === REFUSED_CODE) {
+      // Drop what was refused (it is never resent), learn the address once, stop this pass.
+      for (const job of failed) await queue.ack(job)
+      await deps.planes?.refused(key)
+      await setStatus("refused", { status, code })
       return false
     }
     if (kind === "terminal") {
@@ -272,8 +313,9 @@ export function createDelivery(deps: DeliveryDeps) {
     if (!key) return
     const pending = await queue.list(queueOwnerOf(deps.url, await deps.deviceId())).catch(() => [])
     if (!pending.length || (await pausedFor()) === ownerOf(deps.url, key)) return
-    const wait = record(await deps.store.get("status")).state === "principal-held"
-      ? FEATURE_RETRY_MS
+    const state = record(await deps.store.get("status")).state
+    const wait = state === "principal-held" ? FEATURE_RETRY_MS
+      : state === "plane-held" ? PLANE_RETRY_MS
       : Math.max(1000, Math.min(...pending.map((job) => job.notBefore)) - now())
     clearTimeout(timer)
     timer = setTimeout(() => { void drain() }, Math.min(wait, 15 * 60 * 1000))

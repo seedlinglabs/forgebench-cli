@@ -3,11 +3,11 @@ import { test } from "node:test"
 import { setup } from "../dist/v2/plugin.js"
 import { createCredentialResolver, LEGACY_REFRESH } from "../dist/v2/auth.js"
 import { PROVIDER_ID } from "../dist/v2/options.js"
-import { fakeBackend, fakeConnection, fakeCtx, fakeStorage, installTripwire } from "./helpers.js"
+import { fakeBackend, fakeConnection, fakeCtx, fakeStorage, installTripwire, withWhoami } from "./helpers.js"
 
 const KEY = "fbk_secret_value"
 // Keeps first-read discovery off the network: setup races a failing fetch instead of DNS.
-const OFFLINE = { models: { fetchImpl: () => Promise.reject(new Error("offline")) }, reporting: { autoRetry: false } }
+const OFFLINE = { models: { fetchImpl: withWhoami(() => Promise.reject(new Error("offline"))) }, reporting: { autoRetry: false } }
 const gatewayOptions = {
   gateway: true,
   url: "https://gw.example.com/",
@@ -66,7 +66,7 @@ test("switching another integration's credential leaves the gateway catalog alon
       data: { integrationID: "another-provider", credentialID: "another-credential" },
     }],
   })
-  const close = await setup(ctx, { models: { fetchImpl: backend.fetchImpl } })
+  const close = await setup(ctx, { models: { fetchImpl: withWhoami(backend.fetchImpl) } })
   await close()
   assert.equal(backend.count("/v1/models"), 1)
   assert.equal(reg.reloads, 1)
@@ -120,12 +120,10 @@ test("credential precedence: connection, then apiKey, then FORGEBENCH_GATEWAY_KE
   assert.equal(await createCredentialResolver({ url, env: () => ({}) })(), undefined)
 })
 
-test("a request without any credential sends no Authorization and keeps the session header", async () => {
+test("a request without any credential is stopped with 'connect first'", async () => {
   const { ctx, reg } = fakeCtx(gatewayOptions)
   await setup(ctx, OFFLINE)
-  const out = await send(reg)
-  assert.equal(out.headers.authorization, undefined)
-  assert.equal(out.headers["X-Forgebench-Session-Id"], "ses_1")
+  await assert.rejects(send(reg), /Connect Forgebench first \(\/connect\)\. Nothing was sent/)
 })
 
 test("auth auto registers only the gateway key; browser sign-in is opt-in with auth oauth; none registers neither", async () => {
@@ -202,7 +200,7 @@ const catalogFetch = (calls = []) => async (url, init) => { calls.push({ url: St
 test("discovery replaces the fallback models, survives reloads, and uses the resolved key", async () => {
   const calls = []
   const { ctx, reg, providers } = fakeCtx({ ...gatewayOptions, apiKey: KEY })
-  await setup(ctx, { ...OFFLINE, models: { fetchImpl: catalogFetch(calls) } })
+  await setup(ctx, { ...OFFLINE, models: { fetchImpl: withWhoami(catalogFetch(calls)) } })
   assert.equal(calls[0].url, "https://gw.example.com/v1/models")
   assert.equal(calls[0].init.headers.Authorization, `Bearer ${KEY}`)
   assert.deepEqual([...providers.get(PROVIDER_ID).models.keys()], ["live-model"])
@@ -219,7 +217,7 @@ test("failed or credential-less discovery keeps the fallback list", async () => 
   assert.deepEqual([...failing.providers.get(PROVIDER_ID).models.keys()], ["gpt-5", "claude-x"])
   const calls = []
   const anonymous = fakeCtx(gatewayOptions)
-  await setup(anonymous.ctx, { ...OFFLINE, models: { fetchImpl: catalogFetch(calls) } })
+  await setup(anonymous.ctx, { ...OFFLINE, models: { fetchImpl: withWhoami(catalogFetch(calls)) } })
   assert.equal(calls.length, 0)
   assert.deepEqual([...anonymous.providers.get(PROVIDER_ID).models.keys()], ["gpt-5", "claude-x"])
 })
@@ -233,7 +231,7 @@ test("startup waits for a successful catalog past three seconds", async (t) => {
   const { ctx, providers } = fakeCtx({ ...gatewayOptions, apiKey: KEY })
   const fetchImpl = () => { started(); return response }
   let ready = false
-  const pending = setup(ctx, { ...OFFLINE, models: { fetchImpl } }).then(() => { ready = true })
+  const pending = setup(ctx, { ...OFFLINE, models: { fetchImpl: withWhoami(fetchImpl) } }).then(() => { ready = true })
   await fetching
   t.mock.timers.tick(3_001)
   await new Promise(setImmediate)
@@ -246,14 +244,14 @@ test("startup waits for a successful catalog past three seconds", async (t) => {
 
 test("an empty eligible chat catalog clears the configured fallback", async () => {
   const { ctx, providers } = fakeCtx({ ...gatewayOptions, apiKey: KEY })
-  await setup(ctx, { ...OFFLINE, models: { fetchImpl: async () => Response.json({ data: [{ id: "embed", kind: "embedding" }] }) } })
+  await setup(ctx, { ...OFFLINE, models: { fetchImpl: withWhoami(async () => Response.json({ data: [{ id: "embed", kind: "embedding" }] })) } })
   assert.deepEqual([...providers.get(PROVIDER_ID).models.keys()], [])
 })
 
 for (const status of [401, 403]) {
   test(`HTTP ${status} removes configured fallback models`, async () => {
     const { ctx, providers } = fakeCtx({ ...gatewayOptions, apiKey: KEY })
-    await setup(ctx, { ...OFFLINE, models: { fetchImpl: async () => new Response(null, { status }) } })
+    await setup(ctx, { ...OFFLINE, models: { fetchImpl: withWhoami(async () => new Response(null, { status })) } })
     assert.deepEqual([...providers.get(PROVIDER_ID).models.keys()], [])
   })
 }
@@ -263,7 +261,7 @@ test("a credential event with a working gateway swaps the model list", async () 
   const events = [{ type: "credential.updated", data: {} }]
   const { ctx, providers } = fakeCtx({ ...gatewayOptions }, { events, connection: conn.connection })
   conn.state.credential = { type: "key", key: KEY }
-  await setup(ctx, { ...OFFLINE, models: { fetchImpl: catalogFetch() } })
+  await setup(ctx, { ...OFFLINE, models: { fetchImpl: withWhoami(catalogFetch()) } })
   for (let i = 0; i < 20 && !providers.get(PROVIDER_ID).models.has("live-model"); i++) await new Promise((r) => setTimeout(r, 10))
   assert.ok(providers.get(PROVIDER_ID).models.has("live-model"))
 })
@@ -320,7 +318,7 @@ test("config conflict: a user-defined forgebench provider for another host is le
   const userProvider = { id: PROVIDER_ID, name: "Mine", settings: { baseURL: "https://proxy.corp.example/v1" }, headers: { "X-Mine": "1" }, activation: "disabled" }
   const providers = new Map([[PROVIDER_ID, { provider: userProvider, models: new Map() }]])
   const { ctx, reg, storage } = fakeCtx({ ...gatewayOptions, apiKey: KEY }, { providers })
-  await setup(ctx, { ...OFFLINE, models: { fetchImpl: catalogFetch() } })
+  await setup(ctx, { ...OFFLINE, models: { fetchImpl: withWhoami(catalogFetch()) } })
   assert.deepEqual(userProvider, { id: PROVIDER_ID, name: "Mine", settings: { baseURL: "https://proxy.corp.example/v1" }, headers: { "X-Mine": "1" }, activation: "disabled" })
   assert.equal(reg.provider.length, 0)
   const out = await send(reg)

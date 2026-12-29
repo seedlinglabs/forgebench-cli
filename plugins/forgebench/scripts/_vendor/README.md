@@ -12,6 +12,12 @@ scanner modules from
 | `inspect_ts_mcp_source.py` | TypeScript/JavaScript declarations (only when `tree-sitter` is installed) |
 | `inspect_java_mcp_source.py` | Java agent declarations (stdlib lexer; no MCP call sites) |
 
+`truststore/` is the CLI's vendored copy (MIT, `forgebench_session_reviewer/_vendor/truststore`), so the plugin's
+HTTPS calls can verify with the OS trust store when `FORGEBENCH_CA_BUNDLE` adds a root (`../forgebench_tls.py`).
+It is not plain upstream: it carries ForgeBench's locking patch in `_api.py` (`wrap_socket` and `wrap_bio` hold
+`_ctx_lock` while the shared context is changed, so one thread cannot skip another's hostname check). Keep the patch
+when updating, and keep this copy the same as the CLI's.
+
 **Why a copy and not an import.** Claude Code copies an installed plugin into
 its own cache directory (`~/.claude/plugins/cache/...`), so the scanner can
 only rely on files inside `packages/forgebench-plugin/`. A path back into
@@ -32,3 +38,11 @@ done
 fails when the two drift. `forgebench_scan.py` hashes this script plus these
 five files into the payload's `scanner.sha256`, so the control plane records
 exactly which scanner produced every upload.
+
+# Vendored: Langfuse Claude Code plugin hook
+
+`langfuse_claude_code/` holds the transcript parser and turn assembly of the official Langfuse
+Claude Code plugin (MIT), pinned to one upstream commit, with a few marked patches. Unlike the
+scanner modules above it is third-party code: `langfuse_claude_code/UPSTREAM.md` records the
+commit, every local change and how to update. `scripts/forgebench_traces.py` runs it, with
+`scripts/forgebench_langfuse_otlp.py` standing in for the Langfuse SDK.
